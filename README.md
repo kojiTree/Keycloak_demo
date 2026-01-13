@@ -159,3 +159,12 @@ docker compose down
 docker compose down -v
 ```
 
+
+## DB確認
+```sh
+docker compose exec postgres psql -U keycloak keycloak
+```
+※ keycloakは`realm.id`によって「国」が違う。`master`は特別なrealm。
+ ユーザーを団体で分ける場合は、どっちか
+ - realmで分ける＝厳密
+ - groupで分ける＝ミスらなければ問題なし
