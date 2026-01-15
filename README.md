@@ -168,3 +168,50 @@ docker compose exec postgres psql -U keycloak keycloak
  ユーザーを団体で分ける場合は、どっちか
  - realmで分ける＝厳密
  - groupで分ける＝ミスらなければ問題なし
+
+
+# client デモ
+
+## Clientsから追加：
+
+1) General settings（Step 1）
+- Client type: OpenID Connect
+- Client ID: robot-001（例）
+- Name: 任意
+→ Next
+
+2) Capability config（Step 2)
+
+✅ まず最重要：Client authentication を ON
+これを ON にしないと client_secret が発行されず、client_credentials が成立しません。
+
+> ✅ Client authentication：ON（画像だと Off になってるやつ）  
+> ✅ Authentication flow はこうする（Robot用）  
+> ❌ Standard flow（UIログイン用） → OFF  
+> ❌ Implicit flow → OFF  
+> ❌ Direct access grants（ユーザーパスワードログイン用） → OFF  
+> ✅ Service accounts roles → ON  
+> ❌ OAuth 2.0 Device Authorization Grant → OFF（必要なら後で）  
+> ❌ OIDC CIBA Grant → OFF  
+
+→ Next
+
+3) Login settings（Step 3）
+
+Robotにはログイン画面がないので、ここは基本いらないです。
+空でOK→ Save
+
+## 実行
+Clients → robot-001 → Credentials
+Client secret をコピー
+```sh
+REALM=demo
+CLIENT_ID=robot-001
+CLIENT_SECRET=<client_secret>
+
+curl -s \
+  -d "grant_type=client_credentials" \
+  -d "client_id=${CLIENT_ID}" \
+  -d "client_secret=${CLIENT_SECRET}" \
+  "http://localhost:8080/realms/${REALM}/protocol/openid-connect/token" | jq
+```
