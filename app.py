@@ -1,8 +1,11 @@
 import os
+import time
 from urllib.parse import urlencode
 from uuid import uuid4
 
+import requests
 from authlib.integrations.flask_client import OAuth
+from authlib.jose import jwt, JoseError
 from dotenv import load_dotenv
 from flask import Flask, redirect, render_template_string, session, url_for
 
@@ -18,9 +21,8 @@ KEYCLOAK_CLIENT_SECRET = os.getenv("KEYCLOAK_CLIENT_SECRET", "changeme")
 OIDC_REDIRECT_URI = os.getenv("OIDC_REDIRECT_URI", "http://localhost:5000/callback")
 OIDC_LOGOUT_REDIRECT = os.getenv("OIDC_LOGOUT_REDIRECT", "http://localhost:5000/")
 
-SERVER_METADATA_URL = (
-    f"{KEYCLOAK_BASE_URL}/realms/{KEYCLOAK_REALM}/.well-known/openid-configuration"
-)
+ISSUER = f"{KEYCLOAK_BASE_URL}/realms/{KEYCLOAK_REALM}"
+SERVER_METADATA_URL = f"{ISSUER}/.well-known/openid-configuration"
 
 oauth = OAuth(app)
 oauth.register(
@@ -31,8 +33,12 @@ oauth.register(
     client_kwargs={"scope": "openid profile email"},
 )
 
-# トークンはサーバー側メモリに保持し、クッキーには保存しない
+# トークンはサーバー側メモリに保持（デモ用途）
 token_store: dict[str, dict] = {}
+
+# JWKSを雑にキャッシュ（デモなので簡易）
+_jwks_cache = {"ts": 0, "jwks": None}
+JWKS_TTL_SEC = 300  # 5分
 
 
 def get_token():
@@ -65,6 +71,45 @@ def extract_roles(claims: dict) -> list[str]:
     return sorted(set(realm_roles + resource_roles))
 
 
+def fetch_jwks():
+    now = int(time.time())
+    if _jwks_cache["jwks"] and now - _jwks_cache["ts"] < JWKS_TTL_SEC:
+        return _jwks_cache["jwks"]
+
+    metadata = oauth.keycloak.load_server_metadata()
+    jwks_uri = metadata.get("jwks_uri")
+    if not jwks_uri:
+        raise RuntimeError("jwks_uri not found")
+
+    r = requests.get(jwks_uri, timeout=5)
+    r.raise_for_status()
+    jwks = r.json()
+
+    _jwks_cache["jwks"] = jwks
+    _jwks_cache["ts"] = now
+    return jwks
+
+
+def verify_access_token(access_token: str) -> dict:
+    jwks = fetch_jwks()
+
+    claims_options = {
+        "iss": {"essential": True, "value": ISSUER},
+        "exp": {"essential": True},
+    }
+
+    claims = jwt.decode(access_token, jwks, claims_options=claims_options)
+    claims.validate()
+    c = dict(claims)
+
+    # aud は "account" なので固定比較しない。
+    # 代わりに azp (authorized party) を見る
+    if c.get("azp") != KEYCLOAK_CLIENT_ID:
+        raise PermissionError(f"azp mismatch: {c.get('azp')}")
+
+    return c
+
+
 @app.route("/")
 def index():
     user_claims = session.get("user_claims")
@@ -73,7 +118,7 @@ def index():
         return render_template_string(
             """
             <h1>Keycloak + Flask OIDC デモ</h1>
-            <p>ログインして ID Token のクレームとロールを確認できます。</p>
+            <p>ログインして検証済みクレームとロールを確認できます。</p>
             <a href="{{ url_for('login') }}">Keycloakでログイン</a>
             """,
         )
@@ -82,19 +127,17 @@ def index():
         """
         <h1>ログイン中</h1>
         <p><a href="{{ url_for('protected') }}">/protected へ</a> | <a href="{{ url_for('logout') }}">ログアウト</a></p>
-        <h2>ID Token Claims</h2>
+
+        <h2>Verified Claims (from access_token)</h2>
         <ul>
           <li>sub: {{ user_claims.get("sub") }}</li>
           <li>preferred_username: {{ user_claims.get("preferred_username") }}</li>
           <li>email: {{ user_claims.get("email") or "なし" }}</li>
         </ul>
+
         <h2>付与ロール</h2>
         {% if roles %}
-          <ul>
-          {% for r in roles %}
-            <li>{{ r }}</li>
-          {% endfor %}
-          </ul>
+          <ul>{% for r in roles %}<li>{{ r }}</li>{% endfor %}</ul>
         {% else %}
           <p>ロールなし</p>
         {% endif %}
@@ -112,18 +155,8 @@ def login():
 @app.route("/callback")
 def callback():
     token = oauth.keycloak.authorize_access_token()
-
-    # OIDCのクレームは userinfo を優先（無ければ id_token をデコード）
-    user_claims = token.get("userinfo")
-    if not user_claims:
-        # id_token を検証なしで中身だけ見たい場合（デモ用途）
-        # ※本番は検証必須
-        from authlib.jose import jwt
-        user_claims = jwt.decode(token["id_token"], key=None, claims_options={"iss": {"essential": False}})
-
+    # ここでは「保存だけ」。中身を信じるのは /protected で検証してから
     store_token(token)
-    session["user_claims"] = dict(user_claims)
-    session["roles"] = extract_roles(session["user_claims"])
     return redirect(url_for("protected"))
 
 
@@ -148,18 +181,21 @@ def logout():
 
 @app.route("/protected")
 def protected():
-    user_claims = session.get("user_claims")
-    if not user_claims:
+    token = get_token()
+    if not token or "access_token" not in token:
+        return redirect(url_for("login"))
+
+    try:
+        claims = verify_access_token(token["access_token"])
+        print("aud=", claims.get("aud"), "azp=", claims.get("azp"))
+    except PermissionError:
+        clear_token()
+        session.clear()
         return redirect(url_for("login"))
 
     return render_template_string(
-        """
-        <h1>Protected</h1>
-        <p>このページはログイン必須です。</p>
-        <pre>{{ user_claims | tojson(indent=2) }}</pre>
-        <p><a href="{{ url_for('index') }}">トップへ戻る</a></p>
-        """,
-        user_claims=user_claims,
+        "<h1>Protected</h1><pre>{{ c|tojson(indent=2) }}</pre>",
+        c=claims,
     )
 
 
